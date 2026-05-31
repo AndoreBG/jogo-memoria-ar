@@ -37,6 +37,13 @@
       text-align: center; color: #fff; font-size: 14px;
       text-shadow: 0 1px 3px #000;
     }
+    #crosshair {
+      position: fixed; left: 50%; top: 50%; z-index: 55;
+      width: 22px; height: 22px; margin: -11px 0 0 -11px;
+      border: 2px solid #fff; border-radius: 50%;
+      box-shadow: 0 0 0 1px rgba(0,0,0,.5), inset 0 0 0 1px rgba(0,0,0,.5);
+      pointer-events: none;
+    }
 
     /* Tela inicial */
     #menu {
@@ -76,6 +83,8 @@
   <!-- Overlay exclusivo da AR (só visível durante a sessão) -->
   <div id="arOverlay">
     <div id="arHint">Aponte para uma superfície e toque para posicionar.</div>
+    <!-- mira central: o toque seleciona a carta que estiver sob esta mira -->
+    <div id="crosshair"></div>
     <div id="arDebug" style="position:fixed;top:8px;left:8px;z-index:60;color:#0f0;font:12px monospace;text-shadow:0 1px 2px #000;white-space:pre-line;"></div>
     <button id="exitAR">Sair da AR</button>
   </div>
@@ -405,11 +414,12 @@
           hitSource = src;
           dbg('hit-test OK. Procurando superfícies…');
         }).catch(function (e) {
-          dbg('SEM hit-test: ' + (e && e.name ? e.name : e) + '\nUse o toque para posicionar à sua frente.');
+          dbg('SEM hit-test: ' + (e && e.name ? e.name : e) + '\nToque para posicionar à sua frente.');
         });
 
-        // o evento select dispara em qualquer toque na tela durante a AR
-        session.addEventListener('select', placeBoard);
+        // Em WebXR, TOQUES NA TELA viram o evento 'select' (não viram clique de mouse).
+        // Por isso tratamos tudo aqui: 1º toque posiciona; toques seguintes selecionam cartas.
+        session.addEventListener('select', onXRSelect);
       });
 
       sc.addEventListener('exit-vr', function () {
@@ -427,7 +437,8 @@
       if (!AFRAME.components['reticle-updater']) {
         AFRAME.registerComponent('reticle-updater', {
           tick: function () {
-            if (!arMode || placed) return;
+            // Só atualiza o reticle ENQUANTO o tabuleiro não foi posicionado.
+            if (!arMode || placed) { return; }
             var fr = this.el.sceneEl.frame;
             if (!fr || !hitSource || !refSpace) return;
             var hits = fr.getHitTestResults(hitSource);
@@ -438,10 +449,10 @@
               var p = pose.transform.position;
               ret.setAttribute('position', p.x + ' ' + p.y + ' ' + p.z);
               ret.setAttribute('visible', true);
-              dbg('Superfície detectada! Toque para posicionar.\nhits=' + hits.length);
+              dbg('Superfície OK (hits=' + hits.length + ').\nToque para posicionar.');
             } else {
               ret.setAttribute('visible', false);
-              dbg('Procurando superfície… mova o aparelho.\nhits=0');
+              dbg('Procurando superfície… (hits=0)\nMova o aparelho devagar.');
             }
           }
         });
@@ -449,33 +460,71 @@
       sc.setAttribute('reticle-updater', '');
     }
 
-    // posiciona o tabuleiro. Usa o reticle se houver; senão, à frente da câmera.
+    // Reaproveita um único raycaster THREE para detectar cartas.
+    var _raycaster = null;
+    function getCardHitFromCenter() {
+      var sc = scene();
+      if (!_raycaster) _raycaster = new THREE.Raycaster();
+      var camObj = sc.camera; // câmera ativa (em AR é a do WebXR)
+      if (!camObj) return null;
+      // raio a partir do centro da tela (0,0 em NDC) na direção em que se olha
+      _raycaster.setFromCamera({ x: 0, y: 0 }, camObj);
+
+      // coleta os meshes clicáveis (as a-box das cartas)
+      var els = board().querySelectorAll('.clickable');
+      var meshes = [];
+      for (var i = 0; i < els.length; i++) {
+        var m = els[i].getObject3D('mesh');
+        if (m) { m.userData.__el = els[i]; meshes.push(m); }
+      }
+      var inter = _raycaster.intersectObjects(meshes, false);
+      if (inter.length > 0) return inter[0].object.userData.__el;
+      return null;
+    }
+
+    // Chamado a cada toque na tela durante a AR.
+    function onXRSelect() {
+      if (!placed) { placeBoard(); return; }
+      // tabuleiro já posicionado -> tenta selecionar a carta mirada (centro da tela)
+      var el = getCardHitFromCenter();
+      if (el) {
+        // a .clickable é a a-box; a lógica está no pai (wrapper)
+        var wrap = el.parentNode;
+        onClick(wrap);
+        dbg('Carta selecionada.');
+      } else {
+        dbg('Mire o centro da tela numa carta e toque.');
+      }
+    }
+
+    // posiciona o tabuleiro de forma ESTÁVEL (uma vez), ancorado no mundo.
     function placeBoard() {
       if (placed) return;
       var b = board();
       var ret = reticle();
 
-      if (ret.getAttribute('visible')) {
-        // posiciona onde o reticle está (sobre a superfície real)
-        b.setAttribute('position', ret.getAttribute('position'));
+      if (ret.getAttribute('visible') && lastHitCount > 0) {
+        // posiciona onde o reticle está (sobre a superfície real, fixo no mundo)
+        var rp = ret.getAttribute('position');
+        b.setAttribute('position', rp.x + ' ' + rp.y + ' ' + rp.z);
       } else {
-        // FALLBACK: sem superfície detectada — coloca ~0,6m à frente e abaixo
-        var sc = scene();
-        var camObj = document.getElementById('cam').object3D;
+        // FALLBACK: ~0,6m à frente e abaixo da câmera (também fixo no mundo após posicionar)
+        var camObj = scene().camera;
         var dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camObj.quaternion);
+        dir.y = 0; if (dir.lengthSq() < 1e-4) dir.set(0,0,-1); dir.normalize();
         var pos = new THREE.Vector3();
         camObj.getWorldPosition(pos);
-        pos.add(dir.multiplyScalar(0.6));
-        pos.y -= 0.25;
+        pos.add(dir.multiplyScalar(0.55));
+        pos.y -= 0.30;
         b.setAttribute('position', pos.x + ' ' + pos.y + ' ' + pos.z);
       }
 
       b.setAttribute('rotation', '0 0 0');
       b.setAttribute('visible', true);
-      placed = true;
-      ret.setAttribute('visible', false);
-      $('#arHint').textContent = 'Toque nas cartas para jogar!';
-      dbg('Tabuleiro posicionado.');
+      placed = true;                       // congela: reticle para de atualizar
+      reticle().setAttribute('visible', false);
+      $('#arHint').textContent = 'Mire o centro da tela numa carta e toque para virar.';
+      dbg('Tabuleiro fixo. Toque mirando as cartas.');
     }
 
     function startAR() {
@@ -571,6 +620,6 @@
     Game.init();
   }
   </script>
-<script defer src="https://static.cloudflareinsights.com/beacon.min.js/v833ccba57c9e4d2798f2e76cebdd09a11778172276447" integrity="sha512-57MDmcccJXYtNnH+ZiBwzC4jb2rvgVCEokYN+L/nLlmO8rfYT/gIpW2A569iJ/3b+0UEasghjuZH/ma3wIs/EQ==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
-<script>(function(){function c(){var b=a.contentDocument||a.contentWindow.document;if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a046a822fb9c128c',t:'MTc4MDIzNzYxOQ=='};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js';document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+<script>(function(){function c(){var b=a.contentDocument||a.contentWindow.document;if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a046c07ed9b0ffb4',t:'MTc4MDIzODYxNw=='};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js';document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script defer src="https://static.cloudflareinsights.com/beacon.min.js/v833ccba57c9e4d2798f2e76cebdd09a11778172276447" integrity="sha512-57MDmcccJXYtNnH+ZiBwzC4jb2rvgVCEokYN+L/nLlmO8rfYT/gIpW2A569iJ/3b+0UEasghjuZH/ma3wIs/EQ==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
+</body>
 </html>
