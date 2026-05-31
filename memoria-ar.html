@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Jogo da Memória AR — Frutas</title>
+  <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; font-family: system-ui, sans-serif; }
+
+    /* HUD do jogo (modo 3D e AR) */
+    #hud {
+      position: fixed; top: 8px; left: 0; right: 0; z-index: 20;
+      display: flex; gap: 8px; justify-content: center; align-items: flex-start;
+      pointer-events: none;
+    }
+    #hud .badge {
+      background: rgba(0,0,0,.6); color: #fff; padding: 6px 12px;
+      border-radius: 6px; font-size: 14px; font-weight: 600;
+    }
+    #hud button {
+      pointer-events: auto; border: none; background: #e0533d; color: #fff;
+      padding: 6px 12px; border-radius: 6px; font-size: 14px; cursor: pointer;
+    }
+
+    /* Overlay usado SOMENTE pelo WebXR DOM Overlay (botão sair da AR).
+       Escondido por padrão; só aparece durante a sessão de AR. */
+    #arOverlay { display: none; }
+    #arOverlay:xr-overlay { display: block; }
+    #exitAR {
+      position: fixed; right: 16px; bottom: 16px; z-index: 50;
+      background: rgba(0,0,0,.6); color: #fff; border: 1px solid #fff;
+      padding: 10px 14px; border-radius: 8px; font-weight: 700; font-size: 14px;
+    }
+    #arHint {
+      position: fixed; left: 0; right: 0; bottom: 70px; z-index: 50;
+      text-align: center; color: #fff; font-size: 14px;
+      text-shadow: 0 1px 3px #000;
+    }
+
+    /* Tela inicial */
+    #menu {
+      position: fixed; inset: 0; z-index: 30; color: #fff;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; padding: 24px; background: #1d1b33;
+    }
+    #menu h1 { margin: 0 0 8px; font-size: 24px; }
+    #menu p { opacity: .85; max-width: 380px; line-height: 1.5; margin: 0 0 24px; }
+    #menu button {
+      border: none; border-radius: 8px; padding: 14px 28px; font-size: 16px;
+      font-weight: 700; cursor: pointer; margin: 6px;
+    }
+    #startAR { background: #ffb43c; color: #1d1b33; }
+    #startFlat { background: #3a3760; color: #fff; }
+    #status { margin-top: 16px; font-size: 13px; opacity: .8; min-height: 18px; max-width: 380px; }
+    .hidden { display: none !important; }
+
+    #win {
+      position: fixed; inset: 0; z-index: 40; display: none; color: #fff;
+      flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; background: rgba(0,0,0,.85); padding: 24px;
+    }
+    #win button { border: none; border-radius: 8px; padding: 14px 28px;
+      font-size: 16px; font-weight: 700; cursor: pointer; background: #ffb43c; margin-top: 16px; }
+  </style>
+</head>
+<body>
+
+  <!-- HUD do jogo -->
+  <div id="hud" class="hidden">
+    <div class="badge">Movimentos: <span id="moves">0</span></div>
+    <div class="badge">Pares: <span id="pairs">0</span>/8</div>
+    <button id="restart">Reiniciar</button>
+  </div>
+
+  <!-- Overlay exclusivo da AR (só visível durante a sessão) -->
+  <div id="arOverlay">
+    <div id="arHint">Aponte para uma superfície e toque para posicionar.</div>
+    <button id="exitAR">Sair da AR</button>
+  </div>
+
+  <!-- Menu inicial -->
+  <div id="menu">
+    <h1>Jogo da Memória — Frutas</h1>
+    <p>Encontre os 8 pares de frutas. No modo AR, aponte para uma superfície e toque para posicionar o tabuleiro.</p>
+    <button id="startAR">Iniciar em AR</button>
+    <button id="startFlat">Jogar sem AR (3D)</button>
+    <div id="status"></div>
+  </div>
+
+  <div id="win">
+    <h2>Parabéns! 🎉</h2>
+    <p id="winText"></p>
+    <button onclick="document.getElementById('win').style.display='none'; Game.restart();">Jogar novamente</button>
+  </div>
+
+  <a-scene id="scene"
+    renderer="colorManagement: true; alpha: true"
+    webxr="referenceSpaceType: local; requiredFeatures: hit-test; optionalFeatures: dom-overlay; overlayElement: #arOverlay"
+    vr-mode-ui="enabled: false"
+    background="transparent: true">
+
+    <a-entity light="type: ambient; intensity: 1.0"></a-entity>
+    <a-entity light="type: directional; intensity: 0.5" position="1 3 2"></a-entity>
+
+    <a-camera id="cam" position="0 1.6 0" wasd-controls-enabled="false" look-controls-enabled="false">
+      <!-- cursor: raycaster a partir do mouse/toque, mira nos elementos .clickable -->
+      <a-entity id="cursor" cursor="rayOrigin: mouse" raycaster="objects: .clickable"></a-entity>
+    </a-camera>
+
+    <!-- anel guia do AR -->
+    <a-ring id="reticle" visible="false" radius-inner="0.05" radius-outer="0.07"
+      material="color: #ffb43c; shader: flat; side: double" rotation="-90 0 0"></a-ring>
+
+    <!-- tabuleiro -->
+    <a-entity id="board" visible="false"></a-entity>
+  </a-scene>
+
+  <script>
+  var Game = (function () {
+    'use strict';
+
+    var FRUITS = [
+      { id: 'maca',     draw: drawApple },
+      { id: 'banana',   draw: drawBanana },
+      { id: 'uva',      draw: drawGrapes },
+      { id: 'morango',  draw: drawStrawberry },
+      { id: 'laranja',  draw: drawOrange },
+      { id: 'pera',     draw: drawPear },
+      { id: 'cereja',   draw: drawCherry },
+      { id: 'melancia', draw: drawWatermelon }
+    ];
+
+    var COLS = 4, ROWS = 4;
+    var CARD = 0.11, GAP = 0.02, DEPTH = 0.01;
+
+    var flipped = [], lock = false, moves = 0, pairs = 0;
+    var placed = false, arMode = false;
+    var backTexture = null;
+    var faceTextures = {};
+
+    function $(s){ return document.querySelector(s); }
+    function scene(){ return document.getElementById('scene'); }
+    function board(){ return document.getElementById('board'); }
+    function reticle(){ return document.getElementById('reticle'); }
+
+    // ======================================================
+    //  GRAPHICS — desenho das cartas com Canvas 2D
+    // ======================================================
+    function newCanvas() { var c = document.createElement('canvas'); c.width = c.height = 256; return c; }
+
+    function frame(ctx, bg) {
+      ctx.fillStyle = bg; ctx.fillRect(0,0,256,256);
+      ctx.strokeStyle = '#ddd'; ctx.lineWidth = 8; ctx.strokeRect(8,8,240,240);
+    }
+
+    function makeBackTexture() {
+      var c = newCanvas(), ctx = c.getContext('2d');
+      frame(ctx, '#3a6ea5');
+      ctx.fillStyle = 'rgba(255,255,255,0.18)';
+      for (var y=24; y<256; y+=40) for (var x=24; x<256; x+=40) {
+        ctx.save(); ctx.translate(x,y); ctx.rotate(Math.PI/4);
+        ctx.fillRect(-10,-10,20,20); ctx.restore();
+      }
+      ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(128,128,46,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#3a6ea5'; ctx.font = 'bold 56px sans-serif';
+      ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('?',128,132);
+      return toTexture(c);
+    }
+
+    function makeFaceTexture(fruit) {
+      var c = newCanvas(), ctx = c.getContext('2d');
+      frame(ctx, '#fffdf3'); fruit.draw(ctx);
+      return toTexture(c);
+    }
+
+    function toTexture(canvas) {
+      var t = new THREE.CanvasTexture(canvas);
+      t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
+      return t;
+    }
+
+    function leaf(ctx, x, y) { ctx.fillStyle = '#3aa539'; ctx.beginPath(); ctx.ellipse(x, y, 16, 8, -0.6, 0, Math.PI*2); ctx.fill(); }
+    function stem(ctx, x, y, h) { ctx.strokeStyle = '#6b4a2b'; ctx.lineWidth = 7; ctx.lineCap='round'; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, y-h); ctx.stroke(); }
+
+    function drawApple(ctx) {
+      stem(ctx,128,78,18); leaf(ctx,146,66);
+      ctx.fillStyle = '#e23b3b'; ctx.beginPath();
+      ctx.arc(108,150,50,0,Math.PI*2); ctx.arc(148,150,50,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.beginPath(); ctx.ellipse(100,128,12,20,-0.5,0,Math.PI*2); ctx.fill();
+    }
+    function drawBanana(ctx) {
+      ctx.strokeStyle = '#f4c430'; ctx.lineWidth = 34; ctx.lineCap='round';
+      ctx.beginPath(); ctx.arc(128,90,80,0.35*Math.PI,0.95*Math.PI); ctx.stroke();
+      ctx.strokeStyle = '#e0a800'; ctx.lineWidth = 6;
+      ctx.beginPath(); ctx.arc(128,90,95,0.4*Math.PI,0.9*Math.PI); ctx.stroke();
+      ctx.fillStyle = '#6b4a2b'; ctx.beginPath(); ctx.arc(70,150,8,0,Math.PI*2); ctx.fill();
+    }
+    function drawGrapes(ctx) {
+      stem(ctx,128,70,16); leaf(ctx,146,60);
+      ctx.fillStyle = '#7b3ff2';
+      var rows = [[128],[108,148],[90,128,166],[110,150]], y = 110;
+      for (var r=0; r<rows.length; r++){ for (var i=0;i<rows[r].length;i++){ ctx.beginPath(); ctx.arc(rows[r][i], y, 19, 0, Math.PI*2); ctx.fill(); } y += 30; }
+    }
+    function drawStrawberry(ctx) {
+      ctx.fillStyle = '#3aa539';
+      for (var a=-2;a<=2;a++){ ctx.save(); ctx.translate(128,84); ctx.rotate(a*0.4); ctx.beginPath(); ctx.ellipse(0,-2,10,18,0,0,Math.PI*2); ctx.fill(); ctx.restore(); }
+      ctx.fillStyle = '#e23b5b'; ctx.beginPath();
+      ctx.moveTo(82,108); ctx.quadraticCurveTo(128,108,174,108);
+      ctx.quadraticCurveTo(160,200,128,200); ctx.quadraticCurveTo(96,200,82,108); ctx.fill();
+      ctx.fillStyle = '#ffe082';
+      for (var yy=120; yy<185; yy+=18) for (var xx=98; xx<160; xx+=18){ ctx.beginPath(); ctx.arc(xx + ((yy/18)%2?6:0), yy, 3, 0, Math.PI*2); ctx.fill(); }
+    }
+    function drawOrange(ctx) {
+      leaf(ctx,142,84); stem(ctx,128,92,8);
+      ctx.fillStyle = '#ff8c1a'; ctx.beginPath(); ctx.arc(128,148,56,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.4)'; ctx.lineWidth=3;
+      for (var i=0;i<8;i++){ var ang = i*Math.PI/4; ctx.beginPath(); ctx.moveTo(128,148); ctx.lineTo(128+Math.cos(ang)*54, 148+Math.sin(ang)*54); ctx.stroke(); }
+    }
+    function drawPear(ctx) {
+      stem(ctx,128,80,16); leaf(ctx,144,72);
+      ctx.fillStyle = '#a5d52f';
+      ctx.beginPath(); ctx.arc(128,168,46,0,Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(128,150,34,52,0,0,Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(128,118,22,0,Math.PI*2); ctx.fill();
+    }
+    function drawCherry(ctx) {
+      ctx.strokeStyle = '#6b4a2b'; ctx.lineWidth = 6; ctx.lineCap='round';
+      ctx.beginPath(); ctx.moveTo(128,80); ctx.quadraticCurveTo(100,120,96,150); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(128,80); ctx.quadraticCurveTo(156,120,162,150); ctx.stroke();
+      leaf(ctx,140,82);
+      ctx.fillStyle = '#d11f3a';
+      ctx.beginPath(); ctx.arc(92,172,30,0,Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(166,172,30,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle='rgba(255,255,255,0.4)';
+      ctx.beginPath(); ctx.arc(84,164,8,0,Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(158,164,8,0,Math.PI*2); ctx.fill();
+    }
+    function drawWatermelon(ctx) {
+      ctx.fillStyle = '#2e8b3d'; ctx.beginPath(); ctx.arc(128,140,60,Math.PI,2*Math.PI); ctx.fill();
+      ctx.fillStyle = '#bdf0a0'; ctx.beginPath(); ctx.arc(128,140,52,Math.PI,2*Math.PI); ctx.fill();
+      ctx.fillStyle = '#ff5b6e'; ctx.beginPath(); ctx.arc(128,140,44,Math.PI,2*Math.PI); ctx.fill();
+      ctx.fillStyle = '#222';
+      var seeds=[[100,120],[128,112],[156,120],[112,135],[144,135]];
+      for (var i=0;i<seeds.length;i++){ ctx.beginPath(); ctx.ellipse(seeds[i][0],seeds[i][1],3,6,0,0,Math.PI*2); ctx.fill(); }
+    }
+
+    function buildTextures() {
+      if (backTexture) return;
+      backTexture = makeBackTexture();
+      FRUITS.forEach(function(f){ faceTextures[f.id] = makeFaceTexture(f); });
+    }
+
+    // ======================================================
+    //  Tabuleiro e cartas
+    // ======================================================
+    function buildBoard() {
+      var b = board();
+      while (b.firstChild) b.removeChild(b.firstChild);
+      flipped = []; lock = false; moves = 0; pairs = 0; updateHud();
+
+      var totalW = COLS*CARD + (COLS-1)*GAP;
+      var totalH = ROWS*CARD + (ROWS-1)*GAP;
+      var deck = [];
+      FRUITS.forEach(function(f){ deck.push(f.id, f.id); });
+      shuffle(deck);
+
+      var k = 0;
+      for (var r=0; r<ROWS; r++) for (var c=0; c<COLS; c++) {
+        var x = -totalW/2 + CARD/2 + c*(CARD+GAP);
+        var z = -totalH/2 + CARD/2 + r*(CARD+GAP);
+        var card = makeCard(deck[k]);
+        card.setAttribute('position', x + ' ' + (DEPTH/2 + 0.003) + ' ' + z);
+        b.appendChild(card); k++;
+      }
+    }
+
+    function makeCard(fruitId) {
+      var wrap = document.createElement('a-entity');
+      wrap.dataset.fruit = fruitId;
+      wrap.dataset.state = 'down';
+
+      // Corpo da carta — É ELE QUE RECEBE O CLIQUE (.clickable).
+      var box = document.createElement('a-box');
+      box.setAttribute('width', CARD);
+      box.setAttribute('depth', CARD);
+      box.setAttribute('height', DEPTH);
+      box.setAttribute('color', '#ffffff');
+      box.classList.add('clickable');
+      // clique no box -> dispara lógica no wrapper
+      box.addEventListener('click', function(){ onClick(wrap); });
+      wrap.appendChild(box);
+
+      // Verso (em cima quando "down")
+      var back = document.createElement('a-plane');
+      back.setAttribute('width', CARD*0.95);
+      back.setAttribute('height', CARD*0.95);
+      back.setAttribute('rotation', '-90 0 0');
+      back.setAttribute('position', '0 ' + (DEPTH/2+0.001) + ' 0');
+      back.setAttribute('material', 'shader: flat');
+      back.addEventListener('loaded', function(){
+        var m = back.getObject3D('mesh');
+        if (m){ m.material.map = backTexture; m.material.needsUpdate = true; }
+      });
+      wrap.appendChild(back);
+
+      // Frente com a fruta (embaixo; sobe ao girar 180° em X)
+      var face = document.createElement('a-plane');
+      face.setAttribute('width', CARD*0.95);
+      face.setAttribute('height', CARD*0.95);
+      face.setAttribute('rotation', '90 0 0');
+      face.setAttribute('position', '0 ' + (-DEPTH/2-0.001) + ' 0');
+      face.setAttribute('material', 'shader: flat');
+      face.addEventListener('loaded', function(){
+        var m = face.getObject3D('mesh');
+        if (m){ m.material.map = faceTextures[fruitId]; m.material.needsUpdate = true; }
+      });
+      wrap.appendChild(face);
+
+      wrap.setAttribute('animation__flip',   'property: rotation; to: 180 0 0; dur: 300; startEvents: flip');
+      wrap.setAttribute('animation__unflip', 'property: rotation; to: 0 0 0;   dur: 300; startEvents: unflip');
+
+      return wrap;
+    }
+
+    // ======================================================
+    //  Lógica do jogo
+    // ======================================================
+    function onClick(card) {
+      if (lock || card.dataset.state !== 'down') return;
+      card.dataset.state = 'up';
+      card.emit('flip');
+      flipped.push(card);
+
+      if (flipped.length === 2) {
+        moves++; updateHud(); lock = true;
+        var a = flipped[0], b = flipped[1];
+        if (a.dataset.fruit === b.dataset.fruit) {
+          setTimeout(function(){
+            a.dataset.state = b.dataset.state = 'matched';
+            flipped = []; lock = false;
+            pairs++; updateHud();
+            if (pairs === FRUITS.length) winGame();
+          }, 400);
+        } else {
+          setTimeout(function(){
+            a.dataset.state = b.dataset.state = 'down';
+            a.emit('unflip'); b.emit('unflip');
+            flipped = []; lock = false;
+          }, 800);
+        }
+      }
+    }
+
+    function winGame() {
+      $('#winText').textContent = 'Você completou em ' + moves + ' movimentos!';
+      $('#win').style.display = 'flex';
+    }
+
+    function shuffle(a) {
+      for (var i=a.length-1;i>0;i--){ var j = Math.floor(Math.random()*(i+1)); var t=a[i]; a[i]=a[j]; a[j]=t; }
+    }
+
+    function updateHud() {
+      $('#moves').textContent = moves;
+      $('#pairs').textContent = pairs;
+    }
+
+    // ======================================================
+    //  AR (hit-test)
+    // ======================================================
+    function setupAR() {
+      var sc = scene();
+      var hitSource = null, refSpace = null, session = null;
+
+      sc.addEventListener('enter-vr', function () {
+        if (!sc.is('ar-mode')) return;
+        arMode = true; placed = false;
+        $('#menu').classList.add('hidden');
+        $('#hud').classList.remove('hidden');
+        board().setAttribute('visible', false);
+
+        var cam = document.getElementById('cam');
+        cam.setAttribute('position', '0 0 0');
+        cam.setAttribute('rotation', '0 0 0');
+
+        session = sc.renderer.xr.getSession();
+        session.requestReferenceSpace('viewer').then(function (viewer) {
+          refSpace = sc.renderer.xr.getReferenceSpace();
+          return session.requestHitTestSource({ space: viewer });
+        }).then(function (src) { hitSource = src; })
+          .catch(function(e){ console.warn('hit-test indisponível', e); });
+
+        session.addEventListener('select', placeBoard);
+      });
+
+      sc.addEventListener('exit-vr', function () {
+        arMode = false;
+        if (hitSource) { try { hitSource.cancel(); } catch(e){} hitSource = null; }
+        reticle().setAttribute('visible', false);
+        // volta ao menu
+        $('#hud').classList.add('hidden');
+        $('#menu').classList.remove('hidden');
+        $('#status').textContent = '';
+      });
+
+      function placeBoard() {
+        if (placed || !reticle().getAttribute('visible')) return;
+        var b = board();
+        b.setAttribute('position', reticle().getAttribute('position'));
+        b.setAttribute('visible', true);
+        placed = true;
+        reticle().setAttribute('visible', false);
+        $('#arHint').textContent = 'Toque nas cartas para jogar!';
+      }
+
+      AFRAME.registerComponent('reticle-updater', {
+        tick: function () {
+          if (!arMode || placed || !hitSource || !refSpace) return;
+          var fr = sc.frame; if (!fr) return;
+          var hits = fr.getHitTestResults(hitSource);
+          var ret = reticle();
+          if (hits.length > 0) {
+            var pose = hits[0].getPose(refSpace);
+            var p = pose.transform.position;
+            ret.setAttribute('position', p.x + ' ' + p.y + ' ' + p.z);
+            ret.setAttribute('visible', true);
+          } else {
+            ret.setAttribute('visible', false);
+          }
+        }
+      });
+      sc.setAttribute('reticle-updater', '');
+
+      // botão sair da AR
+      document.getElementById('exitAR').addEventListener('click', function(){
+        var s = sc.renderer.xr.getSession();
+        if (s) s.end();
+      });
+    }
+
+    function startAR() {
+      var sc = scene();
+      if (!window.isSecureContext) {
+        $('#status').textContent = 'A AR exige HTTPS. Abra a página por https:// (ou localhost). Use "Jogar sem AR" por enquanto.';
+        return;
+      }
+      if (!navigator.xr) {
+        $('#status').textContent = 'Este navegador não tem WebXR. No Android use o Chrome (com ARCore). iPhone/Safari não suporta. Use "Jogar sem AR".';
+        return;
+      }
+      $('#status').textContent = 'Verificando suporte a AR…';
+      navigator.xr.isSessionSupported('immersive-ar').then(function (ok) {
+        if (!ok) { $('#status').textContent = 'Seu dispositivo não suporta AR (immersive-ar). Use "Jogar sem AR".'; return; }
+        buildTextures(); buildBoard();
+        $('#status').textContent = 'Iniciando AR…';
+        var p = sc.enterAR ? sc.enterAR() : sc.enterVR();
+        if (p && p.then) {
+          p.catch(function (err) {
+            console.error('enterAR falhou:', err);
+            $('#status').textContent = 'Não foi possível iniciar a AR (' + (err && err.name ? err.name : 'erro') + '). ' +
+              'Verifique se o "Google Play Services para RA" (ARCore) está instalado/atualizado e tente de novo.';
+          });
+        }
+      }).catch(function (err) {
+        $('#status').textContent = 'Erro ao verificar AR: ' + (err && err.message ? err.message : err);
+      });
+    }
+
+    function startFlat() {
+      buildTextures(); buildBoard();
+      $('#menu').classList.add('hidden');
+      $('#hud').classList.remove('hidden');
+      arMode = false; placed = true;
+
+      var b = board();
+      b.setAttribute('position', '0 0 0');
+      b.setAttribute('rotation', '0 0 0');
+      b.setAttribute('visible', true);
+
+      // Câmera fixa, vista de cima inclinada. Sem look-controls.
+      var cam = document.getElementById('cam');
+      cam.setAttribute('position', '0 0.62 0.20');
+      cam.setAttribute('rotation', '-70 0 0');
+    }
+
+    function restart() {
+      buildBoard();
+      if (arMode) { placed = false; board().setAttribute('visible', false); }
+      else { board().setAttribute('visible', true); }
+    }
+
+    function init() {
+      var sc = scene();
+      function boot() {
+        setupAR();
+        $('#startAR').addEventListener('click', startAR);
+        $('#startFlat').addEventListener('click', startFlat);
+        $('#restart').addEventListener('click', restart);
+
+        if (!window.isSecureContext) {
+          $('#status').textContent = 'Dica: para AR é preciso HTTPS. O modo "Jogar sem AR" sempre funciona.';
+        } else if (!navigator.xr) {
+          $('#status').textContent = 'Sem WebXR neste navegador. O modo "Jogar sem AR" sempre funciona.';
+        } else {
+          navigator.xr.isSessionSupported('immersive-ar').then(function (ok) {
+            if (!ok) $('#status').textContent = 'Dica: este aparelho talvez não tenha AR. O modo "Jogar sem AR" sempre funciona.';
+          }).catch(function(){});
+        }
+      }
+      if (sc.hasLoaded) boot(); else sc.addEventListener('loaded', boot);
+    }
+
+    return { init: init, restart: restart };
+  })();
+
+  window.addEventListener('DOMContentLoaded', Game.init);
+  </script>
+<script>(function(){function c(){var b=a.contentDocument||a.contentWindow.document;if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a046777bb9f2b707',t:'MTc4MDIzNTYyNg=='};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js';document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+</html>
