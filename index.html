@@ -76,6 +76,7 @@
   <!-- Overlay exclusivo da AR (só visível durante a sessão) -->
   <div id="arOverlay">
     <div id="arHint">Aponte para uma superfície e toque para posicionar.</div>
+    <div id="arDebug" style="position:fixed;top:8px;left:8px;z-index:60;color:#0f0;font:12px monospace;text-shadow:0 1px 2px #000;white-space:pre-line;"></div>
     <button id="exitAR">Sair da AR</button>
   </div>
 
@@ -369,74 +370,112 @@
     // ======================================================
     //  AR (hit-test)
     // ======================================================
+    // estado do hit-test (compartilhado com o componente de tick)
+    var hitSource = null, refSpace = null, lastHitCount = 0;
+
+    function dbg(msg) {
+      var el = document.getElementById('arDebug');
+      if (el) el.textContent = msg;
+    }
+
     function setupAR() {
       var sc = scene();
-      var hitSource = null, refSpace = null, session = null;
 
       sc.addEventListener('enter-vr', function () {
-        if (!sc.is('ar-mode')) return;
+        if (!sc.is('ar-mode')) { return; }
         arMode = true; placed = false;
+        hitSource = null; refSpace = null; lastHitCount = 0;
         $('#menu').classList.add('hidden');
         $('#hud').classList.remove('hidden');
+        $('#arHint').textContent = 'Mova o aparelho devagar para detectar uma superfície…';
         board().setAttribute('visible', false);
+        reticle().setAttribute('visible', false);
 
         var cam = document.getElementById('cam');
         cam.setAttribute('position', '0 0 0');
         cam.setAttribute('rotation', '0 0 0');
 
-        session = sc.renderer.xr.getSession();
+        var session = sc.renderer.xr.getSession();
+        dbg('AR iniciada. Pedindo hit-test…');
+
         session.requestReferenceSpace('viewer').then(function (viewer) {
           refSpace = sc.renderer.xr.getReferenceSpace();
           return session.requestHitTestSource({ space: viewer });
-        }).then(function (src) { hitSource = src; })
-          .catch(function(e){ console.warn('hit-test indisponível', e); });
+        }).then(function (src) {
+          hitSource = src;
+          dbg('hit-test OK. Procurando superfícies…');
+        }).catch(function (e) {
+          dbg('SEM hit-test: ' + (e && e.name ? e.name : e) + '\nUse o toque para posicionar à sua frente.');
+        });
 
+        // o evento select dispara em qualquer toque na tela durante a AR
         session.addEventListener('select', placeBoard);
       });
 
       sc.addEventListener('exit-vr', function () {
         arMode = false;
         if (hitSource) { try { hitSource.cancel(); } catch(e){} hitSource = null; }
+        refSpace = null;
         reticle().setAttribute('visible', false);
-        // volta ao menu
         $('#hud').classList.add('hidden');
         $('#menu').classList.remove('hidden');
         $('#status').textContent = '';
+        dbg('');
       });
 
-      function placeBoard() {
-        if (placed || !reticle().getAttribute('visible')) return;
-        var b = board();
-        b.setAttribute('position', reticle().getAttribute('position'));
-        b.setAttribute('visible', true);
-        placed = true;
-        reticle().setAttribute('visible', false);
-        $('#arHint').textContent = 'Toque nas cartas para jogar!';
+      // registra o componente de tick ANTES de adicioná-lo
+      if (!AFRAME.components['reticle-updater']) {
+        AFRAME.registerComponent('reticle-updater', {
+          tick: function () {
+            if (!arMode || placed) return;
+            var fr = this.el.sceneEl.frame;
+            if (!fr || !hitSource || !refSpace) return;
+            var hits = fr.getHitTestResults(hitSource);
+            lastHitCount = hits.length;
+            var ret = reticle();
+            if (hits.length > 0) {
+              var pose = hits[0].getPose(refSpace);
+              var p = pose.transform.position;
+              ret.setAttribute('position', p.x + ' ' + p.y + ' ' + p.z);
+              ret.setAttribute('visible', true);
+              dbg('Superfície detectada! Toque para posicionar.\nhits=' + hits.length);
+            } else {
+              ret.setAttribute('visible', false);
+              dbg('Procurando superfície… mova o aparelho.\nhits=0');
+            }
+          }
+        });
+      }
+      sc.setAttribute('reticle-updater', '');
+    }
+
+    // posiciona o tabuleiro. Usa o reticle se houver; senão, à frente da câmera.
+    function placeBoard() {
+      if (placed) return;
+      var b = board();
+      var ret = reticle();
+
+      if (ret.getAttribute('visible')) {
+        // posiciona onde o reticle está (sobre a superfície real)
+        b.setAttribute('position', ret.getAttribute('position'));
+      } else {
+        // FALLBACK: sem superfície detectada — coloca ~0,6m à frente e abaixo
+        var sc = scene();
+        var camObj = document.getElementById('cam').object3D;
+        var dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camObj.quaternion);
+        var pos = new THREE.Vector3();
+        camObj.getWorldPosition(pos);
+        pos.add(dir.multiplyScalar(0.6));
+        pos.y -= 0.25;
+        b.setAttribute('position', pos.x + ' ' + pos.y + ' ' + pos.z);
       }
 
-      AFRAME.registerComponent('reticle-updater', {
-        tick: function () {
-          if (!arMode || placed || !hitSource || !refSpace) return;
-          var fr = sc.frame; if (!fr) return;
-          var hits = fr.getHitTestResults(hitSource);
-          var ret = reticle();
-          if (hits.length > 0) {
-            var pose = hits[0].getPose(refSpace);
-            var p = pose.transform.position;
-            ret.setAttribute('position', p.x + ' ' + p.y + ' ' + p.z);
-            ret.setAttribute('visible', true);
-          } else {
-            ret.setAttribute('visible', false);
-          }
-        }
-      });
-      sc.setAttribute('reticle-updater', '');
-
-      // botão sair da AR
-      document.getElementById('exitAR').addEventListener('click', function(){
-        var s = sc.renderer.xr.getSession();
-        if (s) s.end();
-      });
+      b.setAttribute('rotation', '0 0 0');
+      b.setAttribute('visible', true);
+      placed = true;
+      ret.setAttribute('visible', false);
+      $('#arHint').textContent = 'Toque nas cartas para jogar!';
+      dbg('Tabuleiro posicionado.');
     }
 
     function startAR() {
@@ -491,30 +530,47 @@
     }
 
     function init() {
-      var sc = scene();
-      function boot() {
-        setupAR();
-        $('#startAR').addEventListener('click', startAR);
-        $('#startFlat').addEventListener('click', startFlat);
-        $('#restart').addEventListener('click', restart);
+      // 1) Os listeners dos BOTÕES são anexados JÁ, sem esperar a cena A-Frame.
+      //    (Antes dependiam do evento 'loaded' da cena, que às vezes não dispara.)
+      $('#startAR').addEventListener('click', startAR);
+      $('#startFlat').addEventListener('click', startFlat);
+      $('#restart').addEventListener('click', restart);
 
-        if (!window.isSecureContext) {
-          $('#status').textContent = 'Dica: para AR é preciso HTTPS. O modo "Jogar sem AR" sempre funciona.';
-        } else if (!navigator.xr) {
-          $('#status').textContent = 'Sem WebXR neste navegador. O modo "Jogar sem AR" sempre funciona.';
-        } else {
-          navigator.xr.isSessionSupported('immersive-ar').then(function (ok) {
-            if (!ok) $('#status').textContent = 'Dica: este aparelho talvez não tenha AR. O modo "Jogar sem AR" sempre funciona.';
-          }).catch(function(){});
-        }
+      var exit = document.getElementById('exitAR');
+      if (exit) exit.addEventListener('click', function () {
+        var s = scene().renderer && scene().renderer.xr.getSession();
+        if (s) s.end();
+      });
+
+      // 2) A configuração da AR (listeners da cena) entra quando a cena estiver pronta.
+      var sc = scene();
+      function bootScene() { try { setupAR(); } catch (e) { console.error(e); } }
+      if (sc.hasLoaded) bootScene(); else sc.addEventListener('loaded', bootScene);
+
+      // 3) Mensagem inicial de status.
+      if (!window.isSecureContext) {
+        $('#status').textContent = 'Dica: para AR é preciso HTTPS. O modo "Jogar sem AR" sempre funciona.';
+      } else if (!navigator.xr) {
+        $('#status').textContent = 'Sem WebXR neste navegador. O modo "Jogar sem AR" sempre funciona.';
+      } else {
+        navigator.xr.isSessionSupported('immersive-ar').then(function (ok) {
+          if (!ok) $('#status').textContent = 'Dica: este aparelho talvez não tenha AR. O modo "Jogar sem AR" sempre funciona.';
+        }).catch(function(){});
       }
-      if (sc.hasLoaded) boot(); else sc.addEventListener('loaded', boot);
     }
 
-    return { init: init, restart: restart };
+    // Garante o init mesmo que o DOMContentLoaded já tenha passado.
+    function safeInit() { try { init(); } catch (e) { console.error(e); } }
+
+    return { init: safeInit, restart: restart };
   })();
 
-  window.addEventListener('DOMContentLoaded', Game.init);
+  if (document.readyState === 'loading') {
+    window.addEventListener('DOMContentLoaded', Game.init);
+  } else {
+    Game.init();
+  }
   </script>
-<script>(function(){function c(){var b=a.contentDocument||a.contentWindow.document;if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a046777bb9f2b707',t:'MTc4MDIzNTYyNg=='};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js';document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+<script defer src="https://static.cloudflareinsights.com/beacon.min.js/v833ccba57c9e4d2798f2e76cebdd09a11778172276447" integrity="sha512-57MDmcccJXYtNnH+ZiBwzC4jb2rvgVCEokYN+L/nLlmO8rfYT/gIpW2A569iJ/3b+0UEasghjuZH/ma3wIs/EQ==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||a.contentWindow.document;if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a046a822fb9c128c',t:'MTc4MDIzNzYxOQ=='};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js';document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
